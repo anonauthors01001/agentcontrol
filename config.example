@@ -17,3 +17,13 @@ AGENTCONTROL_REMOTE="${AGENTCONTROL_REMOTE:-}"
 
 # Log and state directory
 AGENTCONTROL_DIR="${AGENTCONTROL_DIR:-$HOME/.agentcontrol}"
+
+# Default profile for provider/account switching (see: agent profiles help)
+# AGENTCONTROL_DEFAULT_PROFILE=""
+
+# Profiles directory (default: ~/.agentcontrol/profiles)
+# AGENTCONTROL_PROFILES_DIR="$HOME/.agentcontrol/profiles"
+
+# Telegram bot integration (see: telegram_bot.py)
+# TELEGRAM_BOT_TOKEN=""
+# TELEGRAM_CHAT_ID=""

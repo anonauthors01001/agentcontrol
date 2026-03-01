@@ -25,10 +25,12 @@ from urllib.parse import urlparse, parse_qs
 PORT = 8888
 DB_PATH = os.path.expanduser("~/.agentcontrol/agents.db")
 LOG_DIR = os.path.expanduser("~/.agentcontrol/logs")
+SESSION_DIR = os.path.expanduser("~/.agentcontrol/sessions")
 POLL_INTERVAL = 3  # seconds between status polls
 
 os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
 os.makedirs(LOG_DIR, exist_ok=True)
+os.makedirs(SESSION_DIR, exist_ok=True)
 
 # ---------------------------------------------------------------------------
 # Database
@@ -107,8 +109,14 @@ def launch_agent(directory, prompt, description="", extra_args=""):
     # Unset CLAUDECODE to avoid nested session detection
     shell_cmd = f'unset CLAUDECODE && cd {json.dumps(directory)} && {claude_cmd} > {json.dumps(log_file)} 2>&1'
 
+    # Set up screen logging to session directory
+    session_dir = _get_session_dir(agent_id)
+    screen_log = os.path.join(session_dir, "screen.log")
+
     screen_cmd = [
         "screen", "-dmS", screen_name,
+        "-h", "50000",                    # large scrollback buffer
+        "-L", "-Logfile", screen_log,     # enable screen logging
         "bash", "-c", shell_cmd
     ]
 
@@ -262,6 +270,229 @@ def _is_screen_alive(screen_name):
 
 
 # ---------------------------------------------------------------------------
+# Session Memory & Thinking Capture
+# ---------------------------------------------------------------------------
+
+def _get_session_dir(agent_id):
+    """Get or create the session directory for an agent."""
+    d = os.path.join(SESSION_DIR, agent_id)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def parse_session_log(agent_id):
+    """Parse a headless agent's stream-json log into transcript.jsonl and thinking.jsonl."""
+    agent = get_agent(agent_id)
+    if not agent:
+        return
+    log_file = agent.get("log_file", "")
+    if not log_file or not os.path.exists(log_file):
+        return
+
+    session_dir = _get_session_dir(agent_id)
+    transcript_path = os.path.join(session_dir, "transcript.jsonl")
+    thinking_path = os.path.join(session_dir, "thinking.jsonl")
+
+    # Copy raw log
+    raw_path = os.path.join(session_dir, "raw.log")
+    try:
+        with open(log_file, "r") as src, open(raw_path, "w") as dst:
+            dst.write(src.read())
+    except Exception:
+        pass
+
+    transcript_entries = []
+    thinking_entries = []
+
+    try:
+        with open(log_file, "r") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+
+                msg_type = obj.get("type", "")
+
+                if msg_type == "assistant" and obj.get("message", {}).get("content"):
+                    entry = {
+                        "role": "assistant",
+                        "content": [],
+                        "timestamp": obj.get("message", {}).get("id", ""),
+                    }
+                    for block in obj["message"]["content"]:
+                        btype = block.get("type", "")
+                        if btype == "thinking":
+                            thinking_entries.append({
+                                "agent_id": agent_id,
+                                "thinking": block.get("thinking", ""),
+                                "timestamp": obj.get("message", {}).get("id", ""),
+                            })
+                            entry["content"].append({"type": "thinking", "summary": block.get("thinking", "")[:200]})
+                        elif btype == "text":
+                            entry["content"].append({"type": "text", "text": block.get("text", "")})
+                        elif btype == "tool_use":
+                            entry["content"].append({
+                                "type": "tool_use",
+                                "name": block.get("name", ""),
+                                "input_preview": str(block.get("input", ""))[:200],
+                            })
+                    transcript_entries.append(entry)
+
+                elif msg_type == "result":
+                    transcript_entries.append({
+                        "role": "result",
+                        "result": obj.get("result", ""),
+                        "cost": obj.get("cost_usd"),
+                        "duration": obj.get("duration_ms"),
+                        "tokens_in": obj.get("num_input_tokens"),
+                        "tokens_out": obj.get("num_output_tokens"),
+                    })
+
+                elif msg_type == "user":
+                    transcript_entries.append({
+                        "role": "user",
+                        "content": obj.get("message", {}).get("content", ""),
+                    })
+
+                elif msg_type == "error":
+                    transcript_entries.append({
+                        "role": "error",
+                        "error": obj.get("error", {}).get("message", str(obj.get("error", ""))),
+                    })
+
+    except Exception as e:
+        print(f"[session] Error parsing log for {agent_id}: {e}", file=sys.stderr)
+        return
+
+    # Write transcript
+    try:
+        with open(transcript_path, "w") as f:
+            for entry in transcript_entries:
+                f.write(json.dumps(entry) + "\n")
+    except Exception as e:
+        print(f"[session] Error writing transcript for {agent_id}: {e}", file=sys.stderr)
+
+    # Write thinking
+    if thinking_entries:
+        try:
+            with open(thinking_path, "w") as f:
+                for entry in thinking_entries:
+                    f.write(json.dumps(entry) + "\n")
+        except Exception as e:
+            print(f"[session] Error writing thinking for {agent_id}: {e}", file=sys.stderr)
+
+
+def generate_context_md(agent_id):
+    """Generate a portable context.md summary for an agent session."""
+    agent = get_agent(agent_id)
+    if not agent:
+        return None
+
+    session_dir = _get_session_dir(agent_id)
+    transcript_path = os.path.join(session_dir, "transcript.jsonl")
+
+    # Read transcript entries
+    entries = []
+    if os.path.exists(transcript_path):
+        try:
+            with open(transcript_path, "r") as f:
+                for line in f:
+                    line = line.strip()
+                    if line:
+                        try:
+                            entries.append(json.loads(line))
+                        except json.JSONDecodeError:
+                            pass
+        except Exception:
+            pass
+
+    # Build context.md
+    lines = ["# Session Context\n"]
+    lines.append("## Metadata\n")
+    lines.append(f"- **Agent ID:** {agent_id}")
+    lines.append(f"- **Directory:** {agent.get('directory', '')}")
+    lines.append(f"- **Description:** {agent.get('description', '')}")
+    lines.append(f"- **Status:** {agent.get('status', '')}")
+    lines.append(f"- **Started:** {agent.get('start_time', '')}")
+    if agent.get("end_time"):
+        lines.append(f"- **Ended:** {agent['end_time']}")
+    if agent.get("prompt") and agent["prompt"] != "(interactive)":
+        lines.append(f"- **Original prompt:** {agent['prompt']}")
+    lines.append("")
+
+    # Extract key info from transcript
+    tool_uses = []
+    text_blocks = []
+    result_text = None
+    errors = []
+
+    for entry in entries:
+        role = entry.get("role", "")
+        if role == "assistant":
+            for block in entry.get("content", []):
+                if block.get("type") == "text":
+                    text_blocks.append(block.get("text", ""))
+                elif block.get("type") == "tool_use":
+                    tool_uses.append(block.get("name", ""))
+        elif role == "result":
+            result_text = entry.get("result", "")
+        elif role == "error":
+            errors.append(entry.get("error", ""))
+
+    if text_blocks:
+        lines.append("## Conversation Summary\n")
+        # Include first and last assistant messages for brevity
+        if len(text_blocks) <= 3:
+            for t in text_blocks:
+                lines.append(t[:500])
+                lines.append("")
+        else:
+            lines.append("### Initial response")
+            lines.append(text_blocks[0][:500])
+            lines.append("")
+            lines.append(f"*... {len(text_blocks) - 2} more assistant messages ...*")
+            lines.append("")
+            lines.append("### Final response")
+            lines.append(text_blocks[-1][:500])
+            lines.append("")
+
+    if tool_uses:
+        lines.append("## Tools Used\n")
+        from collections import Counter
+        counts = Counter(tool_uses)
+        for name, count in counts.most_common():
+            lines.append(f"- {name}: {count}x")
+        lines.append("")
+
+    if result_text:
+        lines.append("## Result\n")
+        lines.append(result_text[:1000])
+        lines.append("")
+
+    if errors:
+        lines.append("## Errors\n")
+        for err in errors:
+            lines.append(f"- {err[:200]}")
+        lines.append("")
+
+    context_md = "\n".join(lines)
+
+    # Write context.md
+    context_path = os.path.join(session_dir, "context.md")
+    try:
+        with open(context_path, "w") as f:
+            f.write(context_md)
+    except Exception as e:
+        print(f"[session] Error writing context.md for {agent_id}: {e}", file=sys.stderr)
+
+    return context_md
+
+
+# ---------------------------------------------------------------------------
 # Background Poller
 # ---------------------------------------------------------------------------
 
@@ -285,6 +516,13 @@ def poll_agent_status():
                                 "UPDATE agents SET status = 'finished', end_time = ? WHERE id = ? AND status = 'running'",
                                 (end_time, agent_id)
                             )
+                    # Parse session log and generate context on finish
+                    try:
+                        parse_session_log(agent_id)
+                        generate_context_md(agent_id)
+                        print(f"[poller] Session data saved for {agent_id}")
+                    except Exception as e:
+                        print(f"[poller] Error saving session data for {agent_id}: {e}", file=sys.stderr)
         except Exception as e:
             print(f"[poller] Error: {e}", file=sys.stderr)
 
@@ -336,6 +574,54 @@ class AgentHandler(BaseHTTPRequestHandler):
             since = params.get("since", [None])[0]
             agents = list_agents(status=status, since_hours=since)
             self._send_json({"agents": agents})
+
+        elif path.startswith("/api/agents/") and path.endswith("/thinking"):
+            agent_id = path.split("/")[-2]
+            thinking_path = os.path.join(SESSION_DIR, agent_id, "thinking.jsonl")
+            if not os.path.exists(thinking_path):
+                self._send_json({"agent_id": agent_id, "thinking": []})
+                return
+            entries = []
+            with open(thinking_path, "r") as f:
+                for line in f:
+                    line = line.strip()
+                    if line:
+                        try:
+                            entries.append(json.loads(line))
+                        except json.JSONDecodeError:
+                            pass
+            self._send_json({"agent_id": agent_id, "thinking": entries})
+
+        elif path.startswith("/api/agents/") and path.endswith("/context"):
+            agent_id = path.split("/")[-2]
+            context_path = os.path.join(SESSION_DIR, agent_id, "context.md")
+            # Generate on demand if not exists
+            if not os.path.exists(context_path):
+                parse_session_log(agent_id)
+                generate_context_md(agent_id)
+            if os.path.exists(context_path):
+                with open(context_path, "r") as f:
+                    self._send_json({"agent_id": agent_id, "context": f.read()})
+            else:
+                self._send_json({"agent_id": agent_id, "context": ""})
+
+        elif path.startswith("/api/agents/") and path.endswith("/transcript"):
+            agent_id = path.split("/")[-2]
+            transcript_path = os.path.join(SESSION_DIR, agent_id, "transcript.jsonl")
+            if not os.path.exists(transcript_path):
+                # Try to parse from raw log
+                parse_session_log(agent_id)
+            entries = []
+            if os.path.exists(transcript_path):
+                with open(transcript_path, "r") as f:
+                    for line in f:
+                        line = line.strip()
+                        if line:
+                            try:
+                                entries.append(json.loads(line))
+                            except json.JSONDecodeError:
+                                pass
+            self._send_json({"agent_id": agent_id, "transcript": entries})
 
         elif path.startswith("/api/agents/"):
             agent_id = path.split("/")[-1]
