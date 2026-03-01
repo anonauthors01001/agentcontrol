@@ -1,0 +1,19 @@
+# AgentControl configuration
+# Copy this file to ~/.agentcontrol/config and edit with your settings.
+# This file is sourced by the shell scripts in this project.
+
+# Hostname or IP of the machine running the agentcontrol server
+AGENTCONTROL_HOST="${AGENTCONTROL_HOST:-localhost}"
+
+# HTTP API port
+AGENTCONTROL_PORT="${AGENTCONTROL_PORT:-8888}"
+
+# SSH target for remote sessions (set to "" for local mode)
+# Example: AGENTCONTROL_REMOTE="user@your-server.local"
+AGENTCONTROL_REMOTE="${AGENTCONTROL_REMOTE:-}"
+
+# Path to the server script (defaults to server.py next to the shell scripts)
+# AGENTCONTROL_SERVER="$HOME/dev/agentcontrol/server.py"
+
+# Log and state directory
+AGENTCONTROL_DIR="${AGENTCONTROL_DIR:-$HOME/.agentcontrol}"
